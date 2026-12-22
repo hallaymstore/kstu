@@ -1,5 +1,6 @@
 const express = require('express');
 const { Pool } = require('pg');
+const crypto = require('crypto');
 const path = require('path');
 
 const app = express();
@@ -71,6 +72,30 @@ const asyncRoute = fn => (req,res,next) => Promise.resolve(fn(req,res,next)).cat
 app.get('/api/health', asyncRoute(async (_req,res) => {
   await pool.query('SELECT 1'); res.json({ ok:true, service:'maktabim-api', database:'connected' });
 }));
+const ADMIN_PASSWORD=process.env.ADMIN_PASSWORD;
+const COOKIE_NAME='maktabim_admin';
+function signature(value){return crypto.createHmac('sha256',ADMIN_PASSWORD||'disabled').update(value).digest('hex');}
+function safeEqual(a,b){const aa=Buffer.from(String(a)),bb=Buffer.from(String(b));return aa.length===bb.length&&crypto.timingSafeEqual(aa,bb);}
+function cookieValue(req){const entry=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(`${COOKIE_NAME}=`));return entry?decodeURIComponent(entry.slice(COOKIE_NAME.length+1)):'';}
+function requireAdmin(req,res,next){
+  if(!ADMIN_PASSWORD)return res.status(503).json({error:'Admin paroli Render muhitida sozlanmagan.'});
+  const token=cookieValue(req),parts=token.split('.');
+  if(parts.length!==2||!safeEqual(parts[1],signature(parts[0])))return res.status(401).json({error:'Tizimga kiring.'});
+  try{const payload=JSON.parse(Buffer.from(parts[0],'base64url').toString());if(payload.exp<Date.now())throw new Error();req.admin=true;return next();}catch{return res.status(401).json({error:'Sessiya tugagan. Qayta kiring.'});}
+}
+app.post('/api/login',(req,res)=>{
+  if(!ADMIN_PASSWORD)return res.status(503).json({error:'Admin paroli Render muhitida sozlanmagan.'});
+  const entered=String(req.body.password||'');
+  const expected=crypto.createHash('sha256').update(ADMIN_PASSWORD).digest('hex');
+  const actual=crypto.createHash('sha256').update(entered).digest('hex');
+  if(!safeEqual(actual,expected))return res.status(401).json({error:'Parol noto‘g‘ri.'});
+  const payload=Buffer.from(JSON.stringify({exp:Date.now()+12*60*60*1000})).toString('base64url');
+  const token=`${payload}.${signature(payload)}`;
+  res.setHeader('Set-Cookie',`${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200${process.env.NODE_ENV==='production'?'; Secure':''}`);
+  res.json({ok:true});
+});
+app.post('/api/logout',(_req,res)=>{res.setHeader('Set-Cookie',`${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${process.env.NODE_ENV==='production'?'; Secure':''}`);res.json({ok:true});});
+app.use('/api',requireAdmin);
 app.get('/api/students', asyncRoute(async (req,res) => {
   const q = String(req.query.q || '').trim();
   const { rows } = await pool.query(`SELECT id,name,class_name AS class,code,attendance_status AS status,score
